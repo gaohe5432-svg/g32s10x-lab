@@ -26,16 +26,20 @@
 > [!IMPORTANT]
 > 主机回归只需要常规 C 工具链。板端构建需要配套的 G32S107 SDK、目标板配置和该应用所需的资源，具体见[板端构建](#板端构建)。
 
+本仓库基于 [DeathFlag/g32s10x-lab](https://github.com/DeathFlag/g32s10x-lab)，保留上游项目目录，并收录适配 im_s10 SDK 的副屏版本。
+
 ## 快速开始
 
-> **我只想用 THE HUB 投屏**　[下载 Windows x64 公测包](https://github.com/DeathFlag/g32s10x-lab/releases/download/hubdisplay-v1.0.16.0-beta.1/THE-HUB-Windows-x64-1.0.16.0.zip) · [第一次投屏图解](apps/usb_display/docs/first-share.md) · [空白板或版本不明](apps/usb_display/docs/board.md) · [认识 THE HUB](apps/usb_display/README.md)。已有配套固件的用户可以跳过下面的编译步骤。
+> **下载本仓库副屏版**　[THE HUB 2.16.1 Endfield：Windows 工具、配套固件和源码](apps/usb_display/releases/v2.16.1-endfield-panel-power/)。支持息屏、亮屏和空格键控制，电脑端无实时画面预览。
+
+> **使用上游 THE HUB 公测版**　[下载 Windows x64 公测包](https://github.com/DeathFlag/g32s10x-lab/releases/download/hubdisplay-v1.0.16.0-beta.1/THE-HUB-Windows-x64-1.0.16.0.zip) · [第一次投屏图解](apps/usb_display/docs/first-share.md) · [空白板或版本不明](apps/usb_display/docs/board.md) · [认识 THE HUB](apps/usb_display/README.md)。已有配套固件的用户可以跳过下面的编译步骤。
 
 ### 下载源码与运行主机回归
 
 在 Linux 或 WSL 中准备 **CMake 3.16 或更新版本**与支持 C11 的编译器。
 
 ```sh
-git clone https://github.com/DeathFlag/g32s10x-lab.git
+git clone https://github.com/gaohe5432-svg/g32s10x-lab.git
 cd g32s10x-lab
 sh tools/run-host-tests.sh
 ```

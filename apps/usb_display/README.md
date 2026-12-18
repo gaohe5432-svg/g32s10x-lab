@@ -2,7 +2,11 @@
 
 用 USB 连接电脑和 G32S107 开发板，在电脑上选一个窗口，小屏就能跟着显示。回到小屏主页，可以看时钟、调亮度、切歌，或打开音乐空间看歌词和频谱。
 
-**[下载 Windows x64 连接中心 1.0.16.0 公测版](https://github.com/DeathFlag/g32s10x-lab/releases/download/hubdisplay-v1.0.16.0-beta.1/THE-HUB-Windows-x64-1.0.16.0.zip)** · [SHA-256 校验值](https://github.com/DeathFlag/g32s10x-lab/releases/download/hubdisplay-v1.0.16.0-beta.1/SHA256SUMS.txt) · [发行说明](https://github.com/DeathFlag/g32s10x-lab/releases/tag/hubdisplay-v1.0.16.0-beta.1)
+**本仓库版本**　[THE HUB 2.16.1 Endfield：下载与使用说明](releases/v2.16.1-endfield-panel-power/)。支持背光开关和空格键控制，电脑端无实时画面预览。请使用该版本的 Windows 工具和配套固件。
+
+以下说明适用于上游 THE HUB 2.25.2-hslo 和 HubDisplay 1.0.16.0。
+
+**[下载上游 Windows x64 连接中心 1.0.16.0 公测版](https://github.com/DeathFlag/g32s10x-lab/releases/download/hubdisplay-v1.0.16.0-beta.1/THE-HUB-Windows-x64-1.0.16.0.zip)** · [SHA-256 校验值](https://github.com/DeathFlag/g32s10x-lab/releases/download/hubdisplay-v1.0.16.0-beta.1/SHA256SUMS.txt) · [发行说明](https://github.com/DeathFlag/g32s10x-lab/releases/tag/hubdisplay-v1.0.16.0-beta.1)
 
 **已预装 THE HUB**　完整解压后双击 `HubDisplay.exe`。[第一次投屏图解](docs/first-share.md) · [故障排查](docs/help.md)
 

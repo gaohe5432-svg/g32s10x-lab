@@ -1,0 +1,10 @@
+{
+  "format": "native RGB565 quiet plates; independent mechanical clock",
+  "generator_sha256": "b2c484889faf708a52d93124f38570a18038262b2b95b4d14b5b60500815e3c7",
+  "sources": {
+    "machine-portrait.png": "dcd26bbc944171bed9029d7ed7c00a3fff086f255afd25ca1d8c7cb3e41d8235",
+    "machine-landscape.png": "ad1d8fac4b853432ad1500aff44fc2bb2c76c042261bb3fb1eb2954ef14d652d",
+    "regulator-portrait.png": "785a5e5d791af85aca88e83e04c4308c454531540c7c6b745184b6a313a5061e",
+    "regulator-landscape.png": "e5c686dafceff77cad6e5abdf941b24924c2520c640bd342fe1029caf3c0947b"
+  }
+}

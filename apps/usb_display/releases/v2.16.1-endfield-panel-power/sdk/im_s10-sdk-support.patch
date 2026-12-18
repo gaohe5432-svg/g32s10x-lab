@@ -1,0 +1,1809 @@
+diff --git a/code/common/src/newlib_port.c b/code/common/src/newlib_port.c
+index ac33aef0..b24ecb9f 100644
+--- a/code/common/src/newlib_port.c
++++ b/code/common/src/newlib_port.c
+@@ -1,4 +1,5 @@
+ #include <fcntl.h>
++#include <malloc.h>
+ #include <reent.h>
+ #include <stdbool.h>
+ #include <stddef.h>
+@@ -400,6 +401,76 @@ void *_sbrk(ptrdiff_t incr)
+ #endif
+ }
+ 
++bool newlib_heap_get_info(newlib_heap_info_t *info)
++{
++#if defined(CONFIG_OS_FREERTOS_USE_HEAP4)
++    if (info != NULL) {
++        *info = (newlib_heap_info_t){0};
++    }
++    return false;
++#else
++    uintptr_t heap_start;
++    uintptr_t heap_end;
++    uintptr_t heap_break;
++    size_t capacity;
++    size_t committed;
++    size_t reusable;
++    size_t uncommitted;
++    size_t free_bytes;
++    struct mallinfo allocation;
++
++    if (info == NULL) {
++        return false;
++    }
++    *info = (newlib_heap_info_t){0};
++
++    heap_start = (uintptr_t)&_user_heap_start;
++    heap_end = (uintptr_t)&_user_heap_end;
++    if (heap_end <= heap_start) {
++        return false;
++    }
++#if defined(CONFIG_RAMDISK_DEVICE_MAPPED_PRE_LOAD)
++    if ((uintptr_t)_mapped_rtosdata_size > (heap_end - heap_start)) {
++        return false;
++    }
++    heap_end -= (uintptr_t)_mapped_rtosdata_size;
++#endif
++    if (heap_end <= heap_start) {
++        return false;
++    }
++
++    __malloc_lock(NULL);
++    if (s_newlib_heap_break == NULL) {
++        s_newlib_heap_break = (char *)heap_start;
++    }
++    heap_break = (uintptr_t)s_newlib_heap_break;
++    allocation = mallinfo();
++    __malloc_unlock(NULL);
++
++    if ((heap_break < heap_start) || (heap_break > heap_end)) {
++        return false;
++    }
++    capacity = (size_t)(heap_end - heap_start);
++    committed = (size_t)(heap_break - heap_start);
++    reusable = allocation.fordblks;
++    if (reusable > committed) {
++        return false;
++    }
++    uncommitted = (size_t)(heap_end - heap_break);
++    free_bytes = uncommitted + reusable;
++    if (free_bytes > capacity) {
++        return false;
++    }
++
++    info->capacity_bytes = capacity;
++    info->free_bytes = free_bytes;
++    info->used_bytes = capacity - free_bytes;
++    info->reusable_bytes = reusable;
++    info->uncommitted_bytes = uncommitted;
++    return true;
++#endif
++}
++
+ void _exit(int exit_status)
+ {
+     (void)exit_status;
+diff --git a/code/include/common/newlib_port.h b/code/include/common/newlib_port.h
+index b8baab32..9cafb450 100644
+--- a/code/include/common/newlib_port.h
++++ b/code/include/common/newlib_port.h
+@@ -5,6 +5,7 @@
+ #ifndef IM_NEWLIB_PORT_H
+ #define IM_NEWLIB_PORT_H
+ 
++#include <stdbool.h>
+ #include <stddef.h>
+ #include <sys/types.h>
+ 
+@@ -12,6 +13,18 @@
+ extern "C" {
+ #endif
+ 
++/** Newlib heap usage and allocator-free-space snapshot. */
++typedef struct {
++    size_t capacity_bytes;
++    size_t free_bytes;
++    size_t used_bytes;
++    size_t reusable_bytes;
++    size_t uncommitted_bytes;
++} newlib_heap_info_t;
++
++/** Read a consistent heap snapshot; returns false for invalid heap bounds. */
++bool newlib_heap_get_info(newlib_heap_info_t *info);
++
+ /**
+  * @brief Write data for newlib stdout and stderr file descriptors.
+  *
+diff --git a/code/include/usb/gadget_display_uac_hid.h b/code/include/usb/gadget_display_uac_hid.h
+index bc913508..65b2a924 100644
+--- a/code/include/usb/gadget_display_uac_hid.h
++++ b/code/include/usb/gadget_display_uac_hid.h
+@@ -197,6 +197,22 @@ struct hid_params {
+     struct hid_report_descriptor des;
+     connect_callback_t connect_cb;
+     hid_request_callback_t request_cb;
++    /* Add MI_04 standard keyboard/mouse/touch input after display, vendor HID,
++     * and UAC interfaces. The existing des remains the MI_01 vendor HID. */
++    uint8_t standard_input;
++};
++
++struct std_hid_status {
++    uint8_t enabled;
++    uint8_t suspended;
++    uint32_t generation;
++    uint32_t busy;
++    uint32_t completed;
++    uint32_t errors;
++    uint32_t leds;
++    uint32_t led_updates;
++    uint32_t suspends;
++    uint32_t resumes;
+ };
+ 
+ /*
+@@ -260,6 +276,12 @@ extern int gadget_display_audio_hid_init(const struct gadget_id *id, struct disp
+ /* display device cleanup */
+ extern void gadget_display_audio_hid_cleanup(void);
+ 
++/* MI_04 standard HID input status and generation-checked report submission. */
++extern struct std_hid_status gadget_std_hid_status(void);
++extern int gadget_std_hid_write(const uint8_t *buffer, uint32_t count,
++                                uint32_t generation);
++extern void gadget_std_hid_idle(uint32_t now, unsigned mask);
++
+ #endif
+ 
+ #endif /* _GADGET_DISPLAY_H_ */
+diff --git a/code/middleware/fb/src/fb_dpu_g32s10.c b/code/middleware/fb/src/fb_dpu_g32s10.c
+index 5e39cfd3..b33c130b 100644
+--- a/code/middleware/fb/src/fb_dpu_g32s10.c
++++ b/code/middleware/fb/src/fb_dpu_g32s10.c
+@@ -40,7 +40,6 @@ typedef struct {
+     fb_layer_config_t user_config;
+ 
+     critical_thread_cond_t done_cond;
+-    thread_waiter_t done_waiter;
+     mutex_t cfg_lock;
+     mutex_t submit_lock;
+     bool is_enabled;
+@@ -219,6 +218,9 @@ static error_code_t fb_dpu_retire_frame(fb_dpu_state_t *state)
+     return ret;
+ }
+ 
++/* Optional consumer of the continuous-scan clock. Runs in IRQ context. */
++extern void fb_dpu_on_scan_end(uint32_t stamp_us) __attribute__((weak));
++
+ static void fb_dpu_irq(dpu_regs_t *dpux, uint32_t irq_status, void *user_ctx)
+ {
+     fb_dpu_state_t *state = (fb_dpu_state_t *)user_ctx;
+@@ -240,9 +242,11 @@ static void fb_dpu_irq(dpu_regs_t *dpux, uint32_t irq_status, void *user_ctx)
+ 
+     if ((irq_status & HAL_DPU_IRQ_DISPLAY_END) != 0U) {
+         state->eod_generation++;
++        if (fb_dpu_on_scan_end && state->panel->interface != LCD_PANEL_IF_SLCD) {
++            fb_dpu_on_scan_end((uint32_t)sys_time_get_us());
++        }
+         state->frame_in_flight = false;
+         os_critical_thread_cond_signal(&state->done_cond);
+-        os_thread_waiter_wakeup(&state->done_waiter);
+     }
+ }
+ 
+@@ -265,6 +269,7 @@ static error_code_t fb_dpu_start_dsi_panel(const lcd_panel_t *panel)
+ {
+     error_code_t ret;
+ 
++    IM_LOGI("display startup: sending DSI panel commands");
+     ret = hal_dsi_send_init_packets(MIPI_DSI, panel, FB_DPU_DSI_TIMEOUT_US);
+     if (ret != IM_OK) {
+         return ret;
+@@ -288,6 +293,7 @@ static error_code_t fb_dpu_start_dsi_panel(const lcd_panel_t *panel)
+         os_msleep(FB_DSI_DISPLAY_ON_DELAY_MS);
+     }
+ 
++    IM_LOGI("display startup: switching DSI to video mode");
+     return hal_dsi_enter_video_mode(MIPI_DSI, panel);
+ }
+ 
+@@ -469,6 +475,7 @@ static error_code_t fb_dpu_init_hw(fb_dpu_state_t *state)
+         goto err_deinit_dpu;
+     }
+ 
++    IM_LOGI("display startup: enabling frame interrupts");
+     ret = fb_dpu_enable_frame_irq(state);
+     if (ret != IM_OK) {
+         IM_LOGE("fb_dpu_enable_frame_irq failed: %d", (int)ret);
+@@ -629,7 +636,6 @@ static error_code_t fb_dpu_open(fb_device_t *dev)
+     state->frame_in_flight     = false;
+     state->eod_generation      = 0U;
+     state->last_irq_status     = 0U;
+-    os_thread_waiter_init(&state->done_waiter);
+     state->is_open             = true;
+ 
+     return IM_OK;
+@@ -648,7 +654,6 @@ static error_code_t fb_dpu_close(fb_device_t *dev)
+     }
+     IM_STATE_CHECK_RETURN(IM_CHECK_SCOPE_STATE, state->is_open, IM_ERR_NOT_READY);
+ 
+-    os_thread_waiter_uninit(&state->done_waiter);
+     fb_dpu_free_mem(state);
+     state->is_open = false;
+     memset(&state->info, 0, sizeof(state->info));
+@@ -954,7 +959,6 @@ static error_code_t fb_dpu_pan_display(fb_device_t *dev, uint32_t frame_index)
+     uint64_t start_generation;
+     uint64_t deadline_us;
+     bool use_user_config;
+-    int wait_ret = 0;
+     error_code_t ret = IM_OK;
+ 
+     IM_PARAM_CHECK(dev != NULL);
+@@ -1062,6 +1066,18 @@ wait_frame_end:
+ 
+         os_enter_critical();
+         generation = state->eod_generation;
++        if ((generation == start_generation) &&
++            (state->panel->interface != LCD_PANEL_IF_SLCD)) {
++            uint64_t now_us = sys_time_get_us();
++            if (now_us < deadline_us) {
++                uint32_t rem_ms = (uint32_t)((deadline_us - now_us + 999ULL) / 1000ULL);
++                if (rem_ms == 0U) {
++                    rem_ms = 1U;
++                }
++                (void)os_critical_thread_cond_wait_timeout(&state->done_cond, rem_ms);
++                generation = state->eod_generation;
++            }
++        }
+         os_exit_critical();
+         if (generation != start_generation) {
+             if (state->panel->interface != LCD_PANEL_IF_SLCD) {
+@@ -1079,11 +1095,11 @@ wait_frame_end:
+                 break;
+             }
+         }
+-        if ((wait_ret != 0) || (sys_time_get_us() >= deadline_us)) {
++        if (sys_time_get_us() >= deadline_us) {
+             ret = IM_ERR_TIMEOUT;
+             break;
+         }
+-        wait_ret = os_thread_waiter_wait_until(&state->done_waiter, deadline_us);
++        sys_time_delay_us(100U);
+     }
+ 
+ out_submit:
+diff --git a/code/middleware/usb/CMakeLists.txt b/code/middleware/usb/CMakeLists.txt
+index 90fe5a49..24cb0afa 100644
+--- a/code/middleware/usb/CMakeLists.txt
++++ b/code/middleware/usb/CMakeLists.txt
+@@ -166,6 +166,7 @@ if(CONFIG_USB_DRIVER)
+             "${CMAKE_CURRENT_LIST_DIR}/gadget/display_uac1_hid/display_uac1_hid.c"
+             "${CMAKE_CURRENT_LIST_DIR}/gadget/display_uac1_hid/f_display.c"
+             "${CMAKE_CURRENT_LIST_DIR}/gadget/display_uac1_hid/f_hid.c"
++            "${CMAKE_CURRENT_LIST_DIR}/gadget/display_uac1_hid/f_std_hid.c"
+             "${CMAKE_CURRENT_LIST_DIR}/gadget/display_uac1_hid/f_uac1.c"
+             "${CMAKE_CURRENT_LIST_DIR}/gadget/display_uac1_hid/u_audio.c")
+     endif()
+diff --git a/code/middleware/usb/gadget/composite.c b/code/middleware/usb/gadget/composite.c
+index c0b812e1..5e6c35cb 100644
+--- a/code/middleware/usb/gadget/composite.c
++++ b/code/middleware/usb/gadget/composite.c
+@@ -560,6 +560,13 @@ static int count_configs(struct usb_composite_dev *cdev, unsigned type)
+ 	return count;
+ }
+ 
++static u16 composite_bcd_usb(struct usb_composite_dev *cdev)
++{
++	if (cdev->ms_os_20)
++		return 0x0210; /* Advertise BOS at either supported speed. */
++	return cdev->gadget->speed >= USB_SPEED_HIGH ? 0x0200 : 0x0110;
++}
++
+ static void device_qual(struct usb_composite_dev *cdev)
+ {
+ 	struct usb_qualifier_descriptor	*qual = cdev->req->buf;
+@@ -567,7 +574,7 @@ static void device_qual(struct usb_composite_dev *cdev)
+ 	qual->bLength = sizeof(*qual);
+ 	qual->bDescriptorType = USB_DT_DEVICE_QUALIFIER;
+ 	/* POLICY: same bcdUSB and device type info at both speeds */
+-	qual->bcdUSB = cdev->desc.bcdUSB;
++	qual->bcdUSB = composite_bcd_usb(cdev);
+ 	qual->bDeviceClass = cdev->desc.bDeviceClass;
+ 	qual->bDeviceSubClass = cdev->desc.bDeviceSubClass;
+ 	qual->bDeviceProtocol = cdev->desc.bDeviceProtocol;
+@@ -1424,10 +1431,7 @@ composite_setup(struct usb_gadget *gadget, const struct usb_ctrlrequest *ctrl)
+ 			cdev->desc.bMaxPacketSize0 =
+ 				cdev->gadget->ep0->maxpacket;
+ 
+-			if (gadget->speed >= USB_SPEED_HIGH)
+-				cdev->desc.bcdUSB = 0x0200;
+-			else
+-				cdev->desc.bcdUSB = 0x0110;
++			cdev->desc.bcdUSB = composite_bcd_usb(cdev);
+ 
+ 			value = min(w_length, (u16) sizeof cdev->desc);
+ 			memcpy(req->buf, &cdev->desc, value);
+@@ -1455,6 +1459,13 @@ composite_setup(struct usb_gadget *gadget, const struct usb_ctrlrequest *ctrl)
+ 				value = min(w_length, (u16) value);
+ 			break;
+ 		case USB_DT_BOS:
++			if (cdev->ms_os_20 && w_index == 0 &&
++			    (w_value & 0xff) == 0) {
++				value = min(w_length, cdev->ms_os_20->bos_len);
++				memcpy(req->buf, cdev->ms_os_20->bos, value);
++				if (value == cdev->ms_os_20->bos_len)
++					printf("USB MS OS 2.0: BOS requested\n");
++			}
+ 			break;
+ 		case USB_DT_OTG:
+ 			break;
+@@ -1529,11 +1540,23 @@ composite_setup(struct usb_gadget *gadget, const struct usb_ctrlrequest *ctrl)
+ 
+ 	default:
+ unknown:
++		if (cdev->ms_os_20 &&
++		    ctrl->bRequestType == (USB_DIR_IN | USB_TYPE_VENDOR | USB_RECIP_DEVICE) &&
++		    ctrl->bRequest == cdev->ms_os_20->vendor_code &&
++		    w_index == 0x07 && w_value == 0) {
++			value = min(w_length, cdev->ms_os_20->set_len);
++			memcpy(req->buf, cdev->ms_os_20->set, value);
++			if (value == cdev->ms_os_20->set_len)
++				printf("USB MS OS 2.0: descriptor set requested (%d bytes)\n", value);
++			goto check_value;
++		}
++
+ 		/*
+ 		 * OS descriptors handling
+ 		 */
+ 		if (cdev->use_os_string && cdev->os_desc_config &&
+-		    (ctrl->bRequestType & USB_TYPE_VENDOR) &&
++		    (ctrl->bRequestType & ~USB_RECIP_MASK) ==
++		    (USB_DIR_IN | USB_TYPE_VENDOR) &&
+ 		    ctrl->bRequest == cdev->b_vendor_code) {
+ 			struct usb_configuration	*os_desc_cfg;
+ 			u8				*buf;
+@@ -1549,10 +1572,8 @@ unknown:
+ 				w_length = USB_COMP_EP0_OS_DESC_BUFSIZ;
+ 			memset(buf, 0, w_length);
+ 			buf[5] = 0x01;
+-			switch (ctrl->bRequestType & USB_RECIP_MASK) {
+-			case USB_RECIP_DEVICE:
+-				if (w_index != 0x4 || (w_value >> 8))
+-					break;
++			if ((ctrl->bRequestType & USB_RECIP_MASK) == USB_RECIP_DEVICE &&
++			    w_index == 0x04 && (w_value & 0xff) == 0) {
+ 				buf[6] = w_index;
+ 				/* Number of ext compat interfaces */
+ 				count = count_ext_compat(os_desc_cfg);
+@@ -1565,11 +1586,27 @@ unknown:
+ 					value = fill_ext_compat(os_desc_cfg, buf);
+ 					value = min_t(u16, w_length, value);
+ 				}
+-				break;
+-			case USB_RECIP_INTERFACE:
+-				if (w_index != 0x5 || (w_value >> 8))
++			} else if (w_index == 0x05) {
++				/* The OS 1.0 spec uses device recipient, with the
++				 * interface in the high byte and page zero in the low.
++				 * Also accept the interface-recipient form used by
++				 * existing hosts with the interface in the low byte.
++				 */
++				interface = -1;
++				switch (ctrl->bRequestType & USB_RECIP_MASK) {
++				case USB_RECIP_DEVICE:
++					if ((w_value & 0xff) == 0)
++						interface = w_value >> 8;
++					break;
++				case USB_RECIP_INTERFACE:
++					if ((w_value >> 8) == 0)
++						interface = w_value & 0xff;
+ 					break;
+-				interface = w_value & 0xFF;
++				}
++				if (interface < 0 || interface >= MAX_CONFIG_INTERFACES ||
++				    interface >= os_desc_cfg->next_interface_id ||
++				    !os_desc_cfg->interface[interface])
++					goto check_value;
+ 				buf[6] = w_index;
+ 				count = count_ext_prop(os_desc_cfg,
+ 					interface);
+@@ -1584,7 +1621,9 @@ unknown:
+ 					if (value >= 0)
+ 						value = min_t(u16, w_length, value);
+ 				}
+-				break;
++				if (cdev->ms_os_20 && interface == 0 && value > 10)
++					printf("USB MS OS 1.0: MI_00 properties requested (%d bytes)\n",
++					       value);
+ 			}
+ 
+ 			goto check_value;
+@@ -1836,6 +1875,7 @@ int composite_os_desc_req_prepare(struct usb_composite_dev *cdev,
+ 	if (!cdev->os_desc_req->buf) {
+ 		ret = -ENOMEM;
+ 		usb_ep_free_request(ep0, cdev->os_desc_req);
++		cdev->os_desc_req = NULL;
+ 		goto end;
+ 	}
+ 	cdev->os_desc_req->context = cdev;
+@@ -1915,8 +1955,10 @@ static int composite_bind(struct usb_gadget *gadget,
+ 
+ 	if (cdev->use_os_string) {
+ 		status = composite_os_desc_req_prepare(cdev, gadget->ep0);
+-		if (status)
+-			goto fail;
++		if (status) {
++			__composite_unbind(gadget, true);
++			return status;
++		}
+ 	}
+ 
+ 	update_unchanged_dev_desc(&cdev->desc, composite->dev);
+diff --git a/code/middleware/usb/gadget/composite.h b/code/middleware/usb/gadget/composite.h
+index 03e8f2c4..8881196d 100644
+--- a/code/middleware/usb/gadget/composite.h
++++ b/code/middleware/usb/gadget/composite.h
+@@ -438,6 +438,14 @@ static inline struct usb_composite_driver *to_cdriver(
+ #define OS_STRING_QW_SIGN_LEN		14
+ #define OS_STRING_IDX			0xEE
+ 
++struct usb_ms_os_20 {
++	const u8 *bos;
++	u16 bos_len;
++	const void *set;
++	u16 set_len;
++	u8 vendor_code;
++};
++
+ /**
+  * struct usb_composite_dev - represents one composite usb gadget
+  * @gadget: read-only, abstracts the gadget's usb peripheral controller
+@@ -487,6 +495,7 @@ struct usb_composite_dev {
+ 	u8				b_vendor_code;
+ 	struct usb_configuration	*os_desc_config;
+ 	unsigned int			use_os_string:1;
++	const struct usb_ms_os_20	*ms_os_20;
+ 
+ 	/* private: */
+ 	/* internals */
+diff --git a/code/middleware/usb/gadget/display_uac1_hid/display_uac1_hid.c b/code/middleware/usb/gadget/display_uac1_hid/display_uac1_hid.c
+index 1a4d616a..27ca0454 100644
+--- a/code/middleware/usb/gadget/display_uac1_hid/display_uac1_hid.c
++++ b/code/middleware/usb/gadget/display_uac1_hid/display_uac1_hid.c
+@@ -6,6 +6,17 @@
+ #include "hid.h"
+ 
+ #define DRIVER_DESC        "USB Display"
++#define DISPLAY_OS_VENDOR_CODE 0x20
++/* Windows caches Microsoft OS string discovery by VID/PID/revision. */
++#define DISPLAY_USB_REVISION   0x0102
++#define DISPLAY_INTERFACE      0
++#define DISPLAY_WINUSB_GUID    "{8237B03F-1FDB-44BD-8222-D1DB087A2428}"
++
++#define MS_OS_20_WINDOWS_VERSION 0x06030000
++/* Bump this when changing the MI_00 properties Windows stores. */
++#define DISPLAY_MS_OS_20_REVISION 1
++#define MS_OS_20_GUID_NAME u"DeviceInterfaceGUIDs"
++#define MS_OS_20_GUID_LIST u"" DISPLAY_WINUSB_GUID u"\0"
+ 
+ extern struct usb_function *display_device_alloc(struct display_edid *edid, struct display_specific_des *des, connect_callback_t connect_cb);
+ extern void display_device_free(void);
+@@ -58,6 +69,111 @@ static struct usb_configuration display_audio_hid_cfg_driver = {
+     .MaxPower = 500,
+ };
+ 
++/* Microsoft OS 1.0 descriptors for the display interface only. */
++static const u8 display_os_signature[] = {
++    'M', 0, 'S', 0, 'F', 0, 'T', 0, '1', 0, '0', 0, '0', 0,
++};
++static char display_os_compat_id[16] = "WINUSB";
++static const char display_os_guid_name[] = "DeviceInterfaceGUID";
++static const char display_os_guid[] = DISPLAY_WINUSB_GUID;
++static struct usb_os_desc_ext_prop display_os_guid_property = {
++    .type = USB_EXT_PROP_UNICODE,
++    .name = display_os_guid_name,
++    .name_len = 2 * sizeof(display_os_guid_name),
++    .data = display_os_guid,
++    .data_len = 2 * sizeof(display_os_guid),
++};
++static struct usb_os_desc display_os_desc = {
++    .ext_compat_id = display_os_compat_id,
++    .ext_prop_len = USB_EXT_PROP_B_PROPERTY_DATA +
++        2 * (sizeof(display_os_guid_name) + sizeof(display_os_guid)),
++    .ext_prop_count = 1,
++};
++static struct usb_os_desc_table display_os_table = {
++    .os_desc = &display_os_desc,
++};
++
++/* The only USB configuration is the default: scope the properties directly
++ * to the display function, so Windows keeps the HID and audio class drivers.
++ */
++static const struct display_os_20_set {
++    struct {
++        u16 length, type;
++        u32 windows_version;
++        u16 total_length;
++    } __attribute__((packed)) header;
++    struct {
++        u16 length, type;
++        u8 first_interface, reserved;
++        u16 total_length;
++    } __attribute__((packed)) function;
++    struct {
++        u16 length, type;
++        char compatible_id[8], sub_compatible_id[8];
++    } __attribute__((packed)) compatible;
++    struct {
++        u16 length, type, data_type, name_length;
++        u16 name[sizeof(MS_OS_20_GUID_NAME) / sizeof(u16)];
++        u16 data_length;
++        u16 data[sizeof(MS_OS_20_GUID_LIST) / sizeof(u16)];
++    } __attribute__((packed)) property;
++    struct {
++        u16 length, type, revision;
++    } __attribute__((packed)) vendor_revision;
++} __attribute__((packed)) display_os_20_set = {
++    .header = {
++        .length = sizeof(display_os_20_set.header),
++        .type = 0x00,
++        .windows_version = MS_OS_20_WINDOWS_VERSION,
++        .total_length = sizeof(display_os_20_set),
++    },
++    .function = {
++        .length = sizeof(display_os_20_set.function),
++        .type = 0x02,
++        .first_interface = DISPLAY_INTERFACE,
++        .total_length = sizeof(display_os_20_set) - sizeof(display_os_20_set.header),
++    },
++    .compatible = {
++        .length = sizeof(display_os_20_set.compatible),
++        .type = 0x03,
++        .compatible_id = "WINUSB",
++    },
++    .property = {
++        .length = sizeof(display_os_20_set.property),
++        .type = 0x04,
++        .data_type = USB_EXT_PROP_UNICODE_MULTI,
++        .name_length = sizeof(MS_OS_20_GUID_NAME),
++        .name = MS_OS_20_GUID_NAME,
++        .data_length = sizeof(MS_OS_20_GUID_LIST),
++        .data = MS_OS_20_GUID_LIST,
++    },
++    .vendor_revision = {
++        .length = sizeof(display_os_20_set.vendor_revision),
++        .type = 0x08,
++        .revision = DISPLAY_MS_OS_20_REVISION,
++    },
++};
++
++static const u8 display_os_20_bos[] = {
++    5, USB_DT_BOS, 5 + 28, 0, 1,
++    28, USB_DT_DEVICE_CAPABILITY, 0x05, 0,
++    /* Microsoft OS 2.0 Platform Capability UUID (USB wire order). */
++    0xdf, 0x60, 0xdd, 0xd8, 0x89, 0x45, 0xc7, 0x4c,
++    0x9c, 0xd2, 0x65, 0x9d, 0x9e, 0x64, 0x8a, 0x9f,
++    MS_OS_20_WINDOWS_VERSION & 0xff, (MS_OS_20_WINDOWS_VERSION >> 8) & 0xff,
++    (MS_OS_20_WINDOWS_VERSION >> 16) & 0xff, MS_OS_20_WINDOWS_VERSION >> 24,
++    sizeof(display_os_20_set) & 0xff, sizeof(display_os_20_set) >> 8,
++    DISPLAY_OS_VENDOR_CODE, 0,
++};
++
++static const struct usb_ms_os_20 display_ms_os_20 = {
++    .bos = display_os_20_bos,
++    .bos_len = sizeof(display_os_20_bos),
++    .set = &display_os_20_set,
++    .set_len = sizeof(display_os_20_set),
++    .vendor_code = DISPLAY_OS_VENDOR_CODE,
++};
++
+ static struct usb_function *f_display;
+ static struct display_params *display_params;
+ 
+@@ -65,6 +181,7 @@ static struct usb_function *f_uac1;
+ static const struct uac_params *uac1_params;
+ 
+ static struct usb_function *f_hid;
++static struct usb_function *f_std_hid;
+ static const struct hid_params *hid_params;
+ 
+ static int display_audio_hid_do_config(struct usb_configuration *c)
+@@ -77,9 +194,13 @@ static int display_audio_hid_do_config(struct usb_configuration *c)
+         goto err_out;
+     }
+ 
++    /* The first interface allocated by the display function is MI_00. */
++    display_os_table.if_id = DISPLAY_INTERFACE;
+     status = usb_add_function(c, f_display);
+     if (status < 0)
+         goto err_add_display;
++    f_display->os_desc_table = &display_os_table;
++    f_display->os_desc_n = 1;
+ 
+     f_hid = hid_device_alloc(&hid_params->des, hid_params->connect_cb, hid_params->request_cb);
+     if (IS_ERR(f_hid)) {
+@@ -101,8 +222,27 @@ static int display_audio_hid_do_config(struct usb_configuration *c)
+     if (status < 0)
+         goto err_add_audio;
+ 
++    /* MI_04 is deliberately appended after the two UAC interfaces. */
++    if (hid_params->standard_input) {
++        f_std_hid = hid_std_device_alloc(NULL);
++        if (IS_ERR(f_std_hid)) {
++            status = PTR_ERR(f_std_hid);
++            f_std_hid = NULL;
++            goto err_std_after_uac;
++        }
++
++        status = usb_add_function(c, f_std_hid);
++        if (status < 0) {
++            hid_std_device_free();
++            f_std_hid = NULL;
++            goto err_std_after_uac;
++        }
++    }
++
+     return status;
+ 
++err_std_after_uac:
++    usb_remove_function(c, f_uac1);
+ err_add_audio:
+     f_audio_free(f_uac1);
+ err_alloc_audio:
+@@ -130,13 +270,28 @@ static int display_audio_hid_bind(struct usb_composite_dev *cdev)
+     device_desc.iSerialNumber = strings[USB_GADGET_SERIAL_IDX].id;
+ 
+     ret = usb_add_config(cdev, &display_audio_hid_cfg_driver, display_audio_hid_do_config);
++    if (ret < 0)
++        return ret;
+ 
+-    return ret;
++    INIT_LIST_HEAD(&display_os_desc.ext_prop);
++    list_add_tail(&display_os_guid_property.entry, &display_os_desc.ext_prop);
++    memcpy(cdev->qw_sign, display_os_signature, sizeof(display_os_signature));
++    cdev->b_vendor_code = DISPLAY_OS_VENDOR_CODE;
++    cdev->os_desc_config = &display_audio_hid_cfg_driver;
++    cdev->desc.bcdDevice = DISPLAY_USB_REVISION;
++    cdev->use_os_string = true;
++    cdev->ms_os_20 = &display_ms_os_20;
++    printf("USB Display: rev %04x, MI_00 Microsoft OS 1.0/2.0\n", DISPLAY_USB_REVISION);
++    return 0;
+ }
+ 
+ static int display_audio_hid_unbind(struct usb_composite_dev *cdev)
+ {
+     f_audio_free(f_uac1);
++    if (f_std_hid) {
++        hid_std_device_free();
++        f_std_hid = NULL;
++    }
+     hid_device_free();
+     display_device_free();
+ 
+diff --git a/code/middleware/usb/gadget/display_uac1_hid/f_std_hid.c b/code/middleware/usb/gadget/display_uac1_hid/f_std_hid.c
+new file mode 100644
+index 00000000..582552ad
+--- /dev/null
++++ b/code/middleware/usb/gadget/display_uac1_hid/f_std_hid.c
+@@ -0,0 +1,1025 @@
++#include <common.h>
++#include <malloc.h>
++#include <os.h>
++#include <usb/gadget_display_uac_hid.h>
++
++#include "../composite.h"
++#include "hid.h"
++
++static const uint8_t s_std_report_desc[] = {
++    0x05,0x0C, 0x09,0x01, 0xA1,0x01, 0x85,0x01,
++    0x15,0x00, 0x26,0xFF,0x03, 0x1A,0x00,0x00, 0x2A,0xFF,0x03,
++    0x75,0x10, 0x95,0x01, 0x81,0x00, 0xC0,
++
++    0x05,0x01, 0x09,0x06, 0xA1,0x01, 0x85,0x02,
++    0x05,0x07, 0x19,0xE0, 0x29,0xE7, 0x15,0x00,0x25,0x01,
++    0x75,0x01, 0x95,0x08, 0x81,0x02, 0x75,0x08,0x95,0x01,0x81,0x01,
++    0x75,0x08, 0x95,0x06, 0x15,0x00,0x25,0x65, 0x05,0x07,
++    0x19,0x00, 0x29,0x65, 0x81,0x00, 0xC0,
++
++    0x05,0x01, 0x09,0x02, 0xA1,0x01, 0x85,0x03,
++    0x05,0x09, 0x19,0x01, 0x29,0x03, 0x15,0x00,0x25,0x01,
++    0x75,0x01, 0x95,0x03, 0x81,0x02, 0x75,0x05,0x95,0x01,0x81,0x01,
++    0x05,0x01, 0x09,0x30, 0x16,0x00,0x80, 0x26,0xFF,0x7F,
++    0x75,0x10, 0x95,0x01, 0x81,0x06, 0x09,0x31, 0x81,0x06,
++    0xC0,
++
++    0x05,0x0D, 0x09,0x04, 0xA1,0x01, 0x85,0x04,
++    0x09,0x42, 0x15,0x00,0x25,0x01,0x75,0x01,0x95,0x01,0x81,0x02,
++    0x75,0x07,0x95,0x01,0x81,0x01, 0x09,0x51, 0x75,0x08,0x95,0x01,0x81,0x02,
++    0x05,0x01, 0x09,0x30, 0x16,0x00,0x00, 0x26,0xFF,0x7F, 0x75,0x10,0x95,0x01,0x81,0x02,
++    0x09,0x31, 0x81,0x02, 0xC0,
++};
++
++#define QUEUE_SIZE        4
++
++static struct f_hidg *my_std_hid;
++
++/*-------------------------------------------------------------------------*/
++/*                           Static descriptors                            */
++
++static struct usb_interface_descriptor stdhid_interface_desc = {
++    .bLength        = sizeof stdhid_interface_desc,
++    .bDescriptorType    = USB_DT_INTERFACE,
++    /* .bInterfaceNumber    = DYNAMIC */
++    .bAlternateSetting    = 0,
++    .bNumEndpoints        = 2,
++    .bInterfaceClass    = USB_CLASS_HID,
++    /* .bInterfaceSubClass    = DYNAMIC */
++    /* .bInterfaceProtocol    = DYNAMIC */
++    /* .iInterface        = DYNAMIC */
++};
++
++static struct hid_descriptor stdhid_desc = {
++    .bLength            = sizeof stdhid_desc,
++    .bDescriptorType        = HID_DT_HID,
++    .bcdHID                = 0x0101,
++    .bCountryCode            = 0x00,
++    .bNumDescriptors        = 0x1,
++    /*.desc[0].bDescriptorType    = DYNAMIC */
++    /*.desc[0].wDescriptorLenght    = DYNAMIC */
++};
++
++/* High-Speed Support */
++
++static struct usb_endpoint_descriptor stdhid_hs_in_ep_desc = {
++    .bLength        = USB_DT_ENDPOINT_SIZE,
++    .bDescriptorType    = USB_DT_ENDPOINT,
++    .bEndpointAddress    = USB_DIR_IN,
++    .bmAttributes        = USB_ENDPOINT_XFER_INT,
++    /*.wMaxPacketSize    = DYNAMIC */
++    .bInterval        = 4, /* FIXME: Add this field in the
++                      * HID gadget configuration?
++                      * (struct stdhid_func_descriptor)
++                      */
++};
++
++static struct usb_endpoint_descriptor stdhid_hs_out_ep_desc = {
++    .bLength        = USB_DT_ENDPOINT_SIZE,
++    .bDescriptorType    = USB_DT_ENDPOINT,
++    .bEndpointAddress    = USB_DIR_OUT,
++    .bmAttributes        = USB_ENDPOINT_XFER_INT,
++    /*.wMaxPacketSize    = DYNAMIC */
++    .bInterval        = 4, /* FIXME: Add this field in the
++                      * HID gadget configuration?
++                      * (struct stdhid_func_descriptor)
++                      */
++};
++
++static struct usb_descriptor_header *stdhid_hs_descriptors[] = {
++    (struct usb_descriptor_header *)&stdhid_interface_desc,
++    (struct usb_descriptor_header *)&stdhid_desc,
++    (struct usb_descriptor_header *)&stdhid_hs_in_ep_desc,
++    (struct usb_descriptor_header *)&stdhid_hs_out_ep_desc,
++    NULL,
++};
++
++/* Full-Speed Support */
++
++static struct usb_endpoint_descriptor stdhid_fs_in_ep_desc = {
++    .bLength        = USB_DT_ENDPOINT_SIZE,
++    .bDescriptorType    = USB_DT_ENDPOINT,
++    .bEndpointAddress    = USB_DIR_IN,
++    .bmAttributes        = USB_ENDPOINT_XFER_INT,
++    /*.wMaxPacketSize    = DYNAMIC */
++    .bInterval        = 10, /* FIXME: Add this field in the
++                       * HID gadget configuration?
++                       * (struct stdhid_func_descriptor)
++                       */
++};
++
++static struct usb_endpoint_descriptor stdhid_fs_out_ep_desc = {
++    .bLength        = USB_DT_ENDPOINT_SIZE,
++    .bDescriptorType    = USB_DT_ENDPOINT,
++    .bEndpointAddress    = USB_DIR_OUT,
++    .bmAttributes        = USB_ENDPOINT_XFER_INT,
++    /*.wMaxPacketSize    = DYNAMIC */
++    .bInterval        = 10, /* FIXME: Add this field in the
++                       * HID gadget configuration?
++                       * (struct stdhid_func_descriptor)
++                       */
++};
++
++static struct usb_descriptor_header *stdhid_fs_descriptors[] = {
++    (struct usb_descriptor_header *)&stdhid_interface_desc,
++    (struct usb_descriptor_header *)&stdhid_desc,
++    (struct usb_descriptor_header *)&stdhid_fs_in_ep_desc,
++    (struct usb_descriptor_header *)&stdhid_fs_out_ep_desc,
++    NULL,
++};
++
++/*-------------------------------------------------------------------------*/
++/*                                 Strings                                 */
++
++#define CT_FUNC_HID_IDX    0
++
++static struct usb_string ct_func_string_defs[] = {
++    [CT_FUNC_HID_IDX].s    = "HID Interface",
++    {},            /* end of list */
++};
++
++static struct usb_gadget_strings ct_func_string_table = {
++    .language    = 0x0409,    /* en-US */
++    .strings    = ct_func_string_defs,
++};
++
++static struct usb_gadget_strings *ct_func_strings[] = {
++    &ct_func_string_table,
++    NULL,
++};
++
++/*-------------------------------------------------------------------------*/
++/*                                usb_function                             */
++
++static inline struct usb_request *stdhid_alloc_ep_req(struct usb_ep *ep, unsigned length)
++{
++    return alloc_ep_req(ep, length);
++}
++
++static void stdhid_set_report_complete(struct usb_ep *ep, struct usb_request *req)
++{
++    struct f_hidg *hidg = (struct f_hidg *) req->context;
++    struct f_hidg_req_list *req_list;
++    unsigned long flags;
++
++    switch (req->status) {
++    case 0:
++        req_list = malloc(sizeof(*req_list));
++        if (!req_list) {
++            printf("%s: Unable to allocate mem for req_list\n", __func__);
++            goto free_req;
++        }
++        memset(req_list, 0, sizeof(*req_list));
++
++        req_list->req = req;
++
++        usb_spin_lock_irqsave(&hidg->read_spinlock, flags);
++        list_add_tail(&req_list->list, &hidg->completed_out_req);
++        usb_spin_unlock_irqrestore(&hidg->read_spinlock, flags);
++
++        os_thread_waiter_wakeup(&hidg->read_wait);
++        break;
++    default:
++        printf("%s: Set report failed %d\n", __func__, req->status);
++        /* FALLTHROUGH */
++    case -ECONNABORTED:        /* hardware forced ep reset */
++    case -ECONNRESET:        /* request dequeued */
++    case -ESHUTDOWN:        /* disconnect from host */
++free_req:
++        free_ep_req(ep, req);
++        return;
++    }
++}
++
++static bool stdhid_req_match(struct usb_function *f, const struct usb_ctrlrequest *ctrl, bool config0)
++{
++    struct f_hidg            *hidg = func_to_hidg(f);
++    u16            w_index = ctrl->wIndex;
++    u16 w_value    = ctrl->wValue;
++
++    if (config0 || (w_index != hidg->interface_id))
++        return false;
++
++    switch ((ctrl->bRequestType << 8) | ctrl->bRequest) {
++    case ((USB_DIR_IN | USB_TYPE_CLASS | USB_RECIP_INTERFACE) << 8
++          | HID_REQ_GET_REPORT):
++        break;
++
++    case ((USB_DIR_IN | USB_TYPE_CLASS | USB_RECIP_INTERFACE) << 8
++          | HID_REQ_GET_PROTOCOL):
++        break;
++
++    case ((USB_DIR_IN | USB_TYPE_CLASS | USB_RECIP_INTERFACE) << 8
++          | HID_REQ_GET_IDLE):
++        break;
++
++    case ((USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE) << 8
++          | HID_REQ_SET_REPORT):
++        break;
++
++    case ((USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE) << 8
++          | HID_REQ_SET_IDLE):
++        break;
++
++    case ((USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE) << 8
++          | HID_REQ_SET_PROTOCOL):
++        if (w_value > HID_REPORT_PROTOCOL)
++            return false;
++        break;
++
++    case ((USB_DIR_IN | USB_TYPE_STANDARD | USB_RECIP_INTERFACE) << 8
++          | USB_REQ_GET_DESCRIPTOR):
++        break;
++
++    default:
++        return false;
++    }
++
++    return true;
++}
++
++static int stdhid_setup(struct usb_function *f, const struct usb_ctrlrequest *ctrl)
++{
++    struct f_hidg            *hidg = func_to_hidg(f);
++    struct usb_composite_dev    *cdev = f->config->cdev;
++    struct usb_request        *req  = cdev->req;
++    int status = 0;
++    u16 value, length;
++    int ret = 0;
++
++    value    = ctrl->wValue;
++    length    = ctrl->wLength;
++
++    switch ((ctrl->bRequestType << 8) | ctrl->bRequest) {
++    case ((USB_DIR_IN | USB_TYPE_CLASS | USB_RECIP_INTERFACE) << 8
++          | HID_REQ_GET_REPORT):
++        if (hidg->request_cb) {
++            ret = hidg->request_cb(req->buf, &length, HID_REQ_GET_REPORT);
++            if (ret < 0)
++                goto stall;
++        } else {
++            /* send an empty report */
++            length = min_t(unsigned, length, hidg->report_length);
++            memset(req->buf, 0x0, length);
++        }
++        goto respond;
++        break;
++
++    case ((USB_DIR_IN | USB_TYPE_CLASS | USB_RECIP_INTERFACE) << 8
++          | HID_REQ_GET_PROTOCOL):
++        length = min_t(uint32_t, length, 1);
++        ((u8 *) req->buf)[0] = hidg->protocol;
++        goto respond;
++        break;
++
++    case ((USB_DIR_IN | USB_TYPE_CLASS | USB_RECIP_INTERFACE) << 8
++          | HID_REQ_GET_IDLE):
++        if (hidg->request_cb) {
++            ret = hidg->request_cb(req->buf, &length, HID_REQ_GET_IDLE);
++            if (ret >= 0)
++                goto respond;
++        }
++        goto stall;
++        break;
++
++    case ((USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE) << 8
++          | HID_REQ_SET_REPORT):
++        if (hidg->request_cb) {
++            ret = hidg->request_cb(req->buf, &length, HID_REQ_SET_REPORT);
++            if (ret >= 0)
++                goto respond;
++        }
++        goto stall;
++        break;
++
++    case ((USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE) << 8
++          | HID_REQ_SET_IDLE):
++        if (hidg->request_cb) {
++            ret = hidg->request_cb(req->buf, &length, HID_REQ_SET_IDLE);
++            if (ret >= 0)
++                goto respond;
++        }
++        goto stall;
++        break;
++
++    case ((USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE) << 8
++          | HID_REQ_SET_PROTOCOL):
++        if (value > HID_REPORT_PROTOCOL)
++            goto stall;
++        length = 0;
++        /*
++         * We assume that programs implementing the Boot protocol
++         * are also compatible with the Report Protocol
++         */
++        if (hidg->bInterfaceSubClass == USB_INTERFACE_SUBCLASS_BOOT) {
++            hidg->protocol = value;
++            goto respond;
++        }
++        goto stall;
++        break;
++
++    case ((USB_DIR_IN | USB_TYPE_STANDARD | USB_RECIP_INTERFACE) << 8
++          | USB_REQ_GET_DESCRIPTOR):
++        switch (value >> 8) {
++        case HID_DT_HID:
++        {
++            struct hid_descriptor stdhid_desc_copy = stdhid_desc;
++
++            stdhid_desc_copy.desc[0].bDescriptorType = HID_DT_REPORT;
++            stdhid_desc_copy.desc[0].wDescriptorLength = hidg->report_desc_length;
++
++            length = min_t(unsigned short, length, stdhid_desc_copy.bLength);
++            memcpy(req->buf, &stdhid_desc_copy, length);
++            goto respond;
++            break;
++        }
++        case HID_DT_REPORT:
++            length = min_t(unsigned short, length, hidg->report_desc_length);
++            memcpy(req->buf, hidg->report_desc, length);
++            goto respond;
++            break;
++
++        default:
++            printf("%s: Unknown descriptor request 0x%x\n", __func__, value >> 8);
++            goto stall;
++            break;
++        }
++        break;
++
++    default:
++        printf("%s: Unknown request 0x%x\n", __func__, ctrl->bRequest);
++        goto stall;
++        break;
++    }
++
++stall:
++    return -EOPNOTSUPP;
++
++respond:
++    req->zero = 0;
++    req->length = length;
++    status = usb_ep_queue(cdev->gadget->ep0, req);
++    if (status < 0)
++        printf("usb_ep_queue error on ep0 %d\n", value);
++    return status;
++}
++
++static void stdhid_disable(struct usb_function *f)
++{
++    struct f_hidg *hidg = func_to_hidg(f);
++    struct f_hidg_req_list *list, *next;
++    unsigned long flags;
++
++    usb_ep_disable(hidg->in_ep);
++    usb_ep_disable(hidg->out_ep);
++
++    usb_spin_lock_irqsave(&hidg->read_spinlock, flags);
++
++    list_for_each_entry_safe(list, next, &hidg->completed_out_req, list) {
++        free_ep_req(hidg->out_ep, list->req);
++        list_del(&list->list);
++        free(list);
++    }
++
++    usb_spin_unlock_irqrestore(&hidg->read_spinlock, flags);
++
++    usb_spin_lock_irqsave(&hidg->write_spinlock, flags);
++    if (!hidg->write_pending) {
++        free_ep_req(hidg->in_ep, hidg->req);
++        hidg->write_pending = 1;
++    }
++
++    hidg->req = NULL;
++    hidg->connect_flag = 0;
++    if (hidg == my_std_hid) {
++        hidg->std_generation++;
++        hidg->std_suspended = 0;
++    }
++    usb_spin_unlock_irqrestore(&hidg->write_spinlock, flags);
++
++    if (hidg->connect_cb)
++        hidg->connect_cb(0);
++
++    os_thread_waiter_wakeup(&my_std_hid->read_wait);
++    os_thread_waiter_wakeup(&my_std_hid->write_wait);
++}
++
++static void stdhid_suspend(struct usb_function *f)
++{
++    struct f_hidg *hidg = func_to_hidg(f);
++    unsigned long flags;
++    usb_spin_lock_irqsave(&hidg->write_spinlock, flags);
++    hidg->std_suspended = 1;
++    hidg->std_generation++;
++    hidg->std_suspends++;
++    usb_spin_unlock_irqrestore(&hidg->write_spinlock, flags);
++}
++
++static void stdhid_resume(struct usb_function *f)
++{
++    struct f_hidg *hidg = func_to_hidg(f);
++    unsigned long flags;
++    usb_spin_lock_irqsave(&hidg->write_spinlock, flags);
++    hidg->std_suspended = 0;
++    hidg->std_generation++;
++    hidg->std_resumes++;
++    usb_spin_unlock_irqrestore(&hidg->write_spinlock, flags);
++}
++
++static int stdhid_set_alt(struct usb_function *f, unsigned intf, unsigned alt)
++{
++    struct f_hidg                *hidg = func_to_hidg(f);
++    struct usb_request            *req_in = NULL;
++    unsigned long                flags;
++    int i, status = 0;
++
++    if (intf != hidg->interface_id)
++        return -EINVAL;
++
++    if (hidg->in_ep != NULL) {
++        /* restart endpoint */
++        usb_ep_disable(hidg->in_ep);
++
++        status = config_ep_by_speed(f->config->cdev->gadget, f, hidg->in_ep);
++        if (status) {
++            printf("%s: config_ep_by_speed FAILED!\n", __func__);
++            goto fail;
++        }
++        status = usb_ep_enable(hidg->in_ep);
++        if (status < 0) {
++            printf("%s: Enable IN endpoint FAILED!\n", __func__);
++            goto fail;
++        }
++        hidg->in_ep->driver_data = hidg;
++
++        req_in = stdhid_alloc_ep_req(hidg->in_ep, hidg->report_length);
++        if (!req_in) {
++            status = -ENOMEM;
++            goto disable_ep_in;
++        }
++    }
++
++    if (hidg->out_ep != NULL) {
++        /* restart endpoint */
++        usb_ep_disable(hidg->out_ep);
++
++        status = config_ep_by_speed(f->config->cdev->gadget, f, hidg->out_ep);
++        if (status) {
++            printf("%s: config_ep_by_speed FAILED!\n", __func__);
++            goto free_req_in;
++        }
++        status = usb_ep_enable(hidg->out_ep);
++        if (status < 0) {
++            printf("%s: Enable OUT endpoint FAILED!\n", __func__);
++            goto free_req_in;
++        }
++        hidg->out_ep->driver_data = hidg;
++
++        /*
++         * allocate a bunch of read buffers and queue them all at once.
++         */
++        for (i = 0; i < QUEUE_SIZE && status == 0; i++) {
++            struct usb_request *req = stdhid_alloc_ep_req(hidg->out_ep, hidg->report_length);
++            if (req) {
++                req->complete = stdhid_set_report_complete;
++                req->context  = hidg;
++                status = usb_ep_queue(hidg->out_ep, req);
++                if (status) {
++                    printf("%s queue req --> %d\n", hidg->out_ep->name, status);
++                    free_ep_req(hidg->out_ep, req);
++                }
++            }
++        }
++    }
++
++    if (hidg->in_ep != NULL) {
++        usb_spin_lock_irqsave(&hidg->write_spinlock, flags);
++        hidg->req = req_in;
++        hidg->connect_flag = 1;
++        hidg->write_pending = 0;
++        if (hidg == my_std_hid) {
++            hidg->std_generation++;
++            hidg->std_suspended = 0;
++        }
++        usb_spin_unlock_irqrestore(&hidg->write_spinlock, flags);
++
++        if (hidg->connect_cb)
++            hidg->connect_cb(1);
++
++        os_thread_waiter_wakeup(&hidg->connect_wait);
++        os_thread_waiter_wakeup(&hidg->write_wait);
++    }
++
++    return 0;
++
++free_req_in:
++    if (req_in)
++        free_ep_req(hidg->in_ep, req_in);
++disable_ep_in:
++    if (hidg->in_ep)
++        usb_ep_disable(hidg->in_ep);
++
++fail:
++    return status;
++}
++
++static int stdhid_bind(struct usb_configuration *c, struct usb_function *f)
++{
++    struct usb_ep        *ep;
++    struct f_hidg        *hidg = func_to_hidg(f);
++    struct usb_string    *us;
++    int            status;
++
++    /* maybe allocate device-global string IDs, and patch descriptors */
++    us = usb_gstrings_attach(c->cdev, ct_func_strings, ARRAY_SIZE(ct_func_string_defs));
++    if (IS_ERR(us))
++        return PTR_ERR(us);
++    stdhid_interface_desc.iInterface = us[CT_FUNC_HID_IDX].id;
++
++    /* allocate instance-specific interface IDs, and patch descriptors */
++    status = usb_interface_id(c, f);
++    if (status < 0)
++        goto fail;
++    stdhid_interface_desc.bInterfaceNumber = status;
++    hidg->interface_id = status;
++
++    /* allocate instance-specific endpoints */
++    status = -ENODEV;
++    ep = usb_ep_autoconfig(c->cdev->gadget, &stdhid_fs_in_ep_desc);
++    if (!ep)
++        goto fail;
++    hidg->in_ep = ep;
++
++    ep = usb_ep_autoconfig(c->cdev->gadget, &stdhid_fs_out_ep_desc);
++    if (!ep)
++        goto fail;
++    hidg->out_ep = ep;
++
++    /* set descriptor dynamic values */
++    stdhid_interface_desc.bInterfaceSubClass = hidg->bInterfaceSubClass;
++    stdhid_interface_desc.bInterfaceProtocol = hidg->bInterfaceProtocol;
++    hidg->protocol = HID_REPORT_PROTOCOL;
++    stdhid_hs_in_ep_desc.wMaxPacketSize = hidg->report_length;
++    stdhid_fs_in_ep_desc.wMaxPacketSize = hidg->report_length;
++    stdhid_hs_out_ep_desc.wMaxPacketSize = hidg->report_length;
++    stdhid_fs_out_ep_desc.wMaxPacketSize = hidg->report_length;
++    /*
++     * We can use stdhid_desc struct here but we should not relay
++     * that its content won't change after returning from this function.
++     */
++    stdhid_desc.desc[0].bDescriptorType = HID_DT_REPORT;
++    stdhid_desc.desc[0].wDescriptorLength = hidg->report_desc_length;
++
++    stdhid_hs_in_ep_desc.bEndpointAddress = stdhid_fs_in_ep_desc.bEndpointAddress;
++    stdhid_hs_out_ep_desc.bEndpointAddress = stdhid_fs_out_ep_desc.bEndpointAddress;
++
++    status = usb_assign_descriptors(f, stdhid_fs_descriptors, stdhid_hs_descriptors);
++    if (status)
++        goto fail;
++
++    return 0;
++
++fail:
++    printf("stdhid_bind FAILED\n");
++    if (hidg->req != NULL) {
++        free_ep_req(hidg->in_ep, hidg->req);
++        hidg->req = NULL;
++    }
++
++    return status;
++}
++
++void stdhid_device_free_internal(void)
++{
++    os_enter_critical();
++    assert(my_std_hid);
++    assert(!my_std_hid->exit_flag);
++    my_std_hid->exit_flag = 1;
++    while (my_std_hid->ops_busy) {
++        os_thread_waiter_wakeup(&my_std_hid->read_wait);
++        os_thread_waiter_wakeup(&my_std_hid->write_wait);
++        os_thread_waiter_wakeup(&my_std_hid->connect_wait);
++        os_exit_critical();
++        os_thread_waiter_wait(&my_std_hid->exit_wait);
++        os_enter_critical();
++    }
++    free(my_std_hid->report_desc);
++    my_std_hid->report_desc = NULL;
++    free(my_std_hid);
++    my_std_hid = NULL;
++    os_exit_critical();
++}
++
++static void stdhid_unbind(struct usb_configuration *c, struct usb_function *f)
++{
++    usb_free_all_descriptors(f);
++}
++
++struct usb_function *stdhid_device_alloc_internal(const struct hid_report_descriptor *hid_report, connect_callback_t connect_cb, hid_request_callback_t request_cb)
++{
++    os_enter_critical();
++
++    assert(my_std_hid == NULL);
++
++    my_std_hid = malloc(sizeof(*my_std_hid));
++    if (my_std_hid == NULL) {
++        os_exit_critical();
++        printf("%s: out of memory\n", __func__);
++        return ERR_PTR(-ENOMEM);
++    }
++    memset(my_std_hid, 0, sizeof(*my_std_hid));
++
++    my_std_hid->connect_cb = connect_cb;
++    my_std_hid->request_cb = request_cb;
++    my_std_hid->bInterfaceSubClass = hid_report->subclass;
++    my_std_hid->bInterfaceProtocol = hid_report->protocol;
++    my_std_hid->report_length = hid_report->report_length;
++    my_std_hid->report_desc_length = hid_report->report_desc_length;
++    my_std_hid->report_desc = malloc(hid_report->report_desc_length);
++    if(my_std_hid->report_desc == NULL) {
++        free(my_std_hid);
++        my_std_hid = NULL;
++        os_exit_critical();
++        printf("%s: out of memory\n", __func__);
++        return ERR_PTR(-ENOMEM);
++    }
++
++    memcpy(my_std_hid->report_desc, hid_report->report_desc, hid_report->report_desc_length);
++
++    my_std_hid->func.name    = "hid";
++    my_std_hid->func.bind    = stdhid_bind;
++    my_std_hid->func.unbind  = stdhid_unbind;
++    my_std_hid->func.set_alt = stdhid_set_alt;
++    my_std_hid->func.disable = stdhid_disable;
++    my_std_hid->func.suspend = stdhid_suspend;
++    my_std_hid->func.resume  = stdhid_resume;
++    my_std_hid->func.setup   = stdhid_setup;
++    my_std_hid->func.req_match   = stdhid_req_match;
++
++    my_std_hid->req = NULL;
++    my_std_hid->write_pending = 1;
++    spin_lock_init_recursive(&my_std_hid->write_spinlock);
++    spin_lock_init_recursive(&my_std_hid->read_spinlock);
++    os_thread_waiter_init(&my_std_hid->write_wait);
++    os_thread_waiter_init(&my_std_hid->read_wait);
++    os_thread_waiter_init(&my_std_hid->connect_wait);
++    os_thread_waiter_init(&my_std_hid->exit_wait);
++    INIT_LIST_HEAD(&my_std_hid->completed_out_req);
++
++    os_exit_critical();
++
++    return &my_std_hid->func;
++}
++
++static void f_stdhid_req_complete(struct usb_ep *ep, struct usb_request *req)
++{
++    struct f_hidg *hidg = (struct f_hidg *)ep->driver_data;
++    unsigned long flags;
++
++    if (req->status != 0)
++        printf("%s: End Point Request ERROR: %d\n", __func__, req->status);
++
++    usb_spin_lock_irqsave(&hidg->write_spinlock, flags);
++    hidg->write_pending = 0;
++    if (hidg == my_std_hid) {
++        hidg->std_completed++;
++        if (req->status != 0)
++            hidg->std_errors++;
++    }
++    usb_spin_unlock_irqrestore(&hidg->write_spinlock, flags);
++    os_thread_waiter_wakeup(&hidg->write_wait);
++
++}
++
++/*-------------------------------------------------------------------------*/
++/*                              Char Device                                */
++
++static int check_set_busy(void)
++{
++    os_enter_critical();
++
++    if (my_std_hid == NULL) {
++        os_exit_critical();
++        printf("%s: device not initialized\n", __func__);
++        return -ENODEV;
++    }
++
++    my_std_hid->ops_busy++;
++    os_exit_critical();
++
++    return 0;
++}
++
++static void set_no_busy(void)
++{
++    os_enter_critical();
++    if (my_std_hid) {
++        my_std_hid->ops_busy--;
++        if (my_std_hid->exit_flag)
++            os_thread_waiter_wakeup(&my_std_hid->exit_wait);
++    }
++    os_exit_critical();
++}
++
++int stdhid_read_internal(uint8_t *buffer, uint32_t count, uint8_t block, uint32_t timeout_ms)
++{
++    struct f_hidg_req_list *list;
++    struct usb_request *req;
++    unsigned long flags;
++    int ret;
++
++    if (!count || buffer == NULL)
++        return 0;
++
++    if (check_set_busy())
++        return -ENODEV;
++
++    usb_spin_lock_irqsave(&my_std_hid->read_spinlock, flags);
++
++    if (!my_std_hid->connect_flag) {
++        ret = -ENOLINK;
++        goto out;
++    }
++
++    /* wait for at least one buffer to complete */
++    while (list_empty(&my_std_hid->completed_out_req)) {
++        if (!block) {
++            ret = -EAGAIN;
++            goto out;
++        }
++
++        usb_spin_unlock_irqrestore(&my_std_hid->read_spinlock, flags);
++        ret = os_thread_waiter_wait_timeout(&my_std_hid->read_wait, timeout_ms);
++        usb_spin_lock_irqsave(&my_std_hid->read_spinlock, flags);
++
++        if (my_std_hid->exit_flag) {
++            ret = -ENODEV;
++            goto out;
++        }
++
++        if (!my_std_hid->connect_flag) {
++            ret = -ENOLINK;
++            goto out;
++        }
++
++        if (ret) {
++            ret = -ETIMEDOUT;
++            goto out;
++        }
++    }
++
++    /* pick the first one */
++    list = list_first_entry(&my_std_hid->completed_out_req,
++                struct f_hidg_req_list, list);
++
++    /*
++     * Remove this from list to protect it from beign free()
++     * while host disables our function
++     */
++    req = list->req;
++    count = min_t(uint32_t, count, req->actual - list->pos);
++
++    /* copy to user outside spinlock */
++    memcpy(buffer, req->buf + list->pos, count);
++    list->pos += count;
++
++    /*
++     * if this request is completely handled and transfered to
++     * userspace, remove its entry from the list and requeue it
++     * again. Otherwise, we will revisit it again upon the next
++     * call, taking into account its current read position.
++     */
++    if (list->pos == req->actual) {
++        list_del(&list->list);
++        free(list);
++
++        req->length = my_std_hid->report_length;
++        ret = usb_ep_queue(my_std_hid->out_ep, req);
++        if (ret < 0) {
++            printf("%s queue req --> %d\n", my_std_hid->out_ep->name, ret);
++            free_ep_req(my_std_hid->out_ep, req);
++        }
++    } else {
++        os_thread_waiter_wakeup(&my_std_hid->read_wait);
++    }
++
++    ret = count;
++out:
++    usb_spin_unlock_irqrestore(&my_std_hid->read_spinlock, flags);
++    set_no_busy();
++    return ret;
++}
++
++int stdhid_write_internal(const uint8_t *buffer, uint32_t count, uint8_t block, uint32_t timeout_ms)
++{
++    int ret;
++    uint32_t len = 0;
++    unsigned long flags;
++    struct usb_request *req;
++
++    if (!count || buffer == NULL)
++        return 0;
++
++    if (check_set_busy())
++        return -ENODEV;
++
++    usb_spin_lock_irqsave(&my_std_hid->write_spinlock, flags);
++
++    if (!my_std_hid->connect_flag) {
++        ret = -ENOLINK;
++        goto out;
++    }
++
++    /* write queue */
++    while (my_std_hid->write_pending) {
++        if (!block) {
++            ret = -EAGAIN;
++            goto out;
++        }
++
++        usb_spin_unlock_irqrestore(&my_std_hid->write_spinlock, flags);
++        ret = os_thread_waiter_wait_timeout(&my_std_hid->write_wait, timeout_ms);
++        usb_spin_lock_irqsave(&my_std_hid->write_spinlock, flags);
++
++        if (my_std_hid->exit_flag) {
++            ret = -ENODEV;
++            goto out;
++        }
++
++        if (!my_std_hid->connect_flag) {
++            ret = -ENOLINK;
++            goto out;
++        }
++
++        if (ret) {
++            ret = -ETIMEDOUT;
++            goto out;
++        }
++    }
++
++    my_std_hid->write_pending = 1;
++
++    if (my_std_hid->req) {
++        req = my_std_hid->req;
++        len  = min_t(unsigned, count, my_std_hid->report_length);
++
++        memcpy(req->buf, buffer, len);
++
++        req->status   = 0;
++        req->zero     = 0;
++        req->length   = len;
++        req->complete = f_stdhid_req_complete;
++        req->context  = my_std_hid;
++
++        ret = usb_ep_queue(my_std_hid->in_ep, req);
++        if (ret < 0) {
++            my_std_hid->write_pending = 0;
++            os_thread_waiter_wakeup(&my_std_hid->write_wait);
++            printf("usb_ep_queue error on int endpoint %zd\n", ret);
++            goto out;
++        }
++    }
++
++    ret = len;
++out:
++    usb_spin_unlock_irqrestore(&my_std_hid->write_spinlock, flags);
++    set_no_busy();
++    return ret;
++}
++
++int stdhid_get_connect_status_internal(void)
++{
++    int status;
++
++    os_enter_critical();
++
++    if (my_std_hid == NULL) {
++        os_exit_critical();
++        printf("%s: device not initialized\n", __func__);
++        return -ENODEV;
++    }
++
++    if (my_std_hid->connect_flag)
++        status = 1;
++    else
++        status = 0;
++
++    os_exit_critical();
++
++    return status;
++}
++
++int stdhid_wait_connect_internal(uint32_t timeout_ms)
++{
++    int ret;
++
++    if (check_set_busy())
++        return -ENODEV;
++
++    while (!my_std_hid->connect_flag) {
++        ret = os_thread_waiter_wait_timeout(&my_std_hid->connect_wait, timeout_ms);
++
++        if (my_std_hid->exit_flag) {
++            ret = -ENODEV;
++            goto out;
++        }
++
++        if (ret) {
++            ret = -ETIMEDOUT;
++            goto out;
++        }
++    }
++
++    ret = 0;
++out:
++    set_no_busy();
++    return ret;
++}
++
++struct usb_function *hid_std_device_alloc(connect_callback_t connect_cb)
++{
++    static const struct hid_report_descriptor report = {
++        .subclass = 0U,
++        .protocol = 0U,
++        .report_length = 9U,
++        .report_desc_length = sizeof(s_std_report_desc),
++        .report_desc = s_std_report_desc,
++    };
++    return stdhid_device_alloc_internal(&report, connect_cb, NULL);
++}
++
++void hid_std_device_free(void)
++{
++    stdhid_device_free_internal();
++}
++
++struct std_hid_status gadget_std_hid_status(void)
++{
++    struct std_hid_status s = {0};
++    unsigned long flags;
++    if (!my_std_hid)
++        return s;
++    usb_spin_lock_irqsave(&my_std_hid->write_spinlock, flags);
++    s.enabled = my_std_hid->connect_flag != 0;
++    s.suspended = my_std_hid->std_suspended != 0;
++    s.generation = my_std_hid->std_generation;
++    s.busy = my_std_hid->write_pending != 0;
++    s.completed = my_std_hid->std_completed;
++    s.errors = my_std_hid->std_errors;
++    s.leds = my_std_hid->std_leds;
++    s.led_updates = my_std_hid->std_led_updates;
++    s.suspends = my_std_hid->std_suspends;
++    s.resumes = my_std_hid->std_resumes;
++    usb_spin_unlock_irqrestore(&my_std_hid->write_spinlock, flags);
++    return s;
++}
++
++int gadget_std_hid_write(const uint8_t *buffer, uint32_t count, uint32_t generation)
++{
++    unsigned long flags;
++    int ret;
++    if (!my_std_hid || !buffer || !count || count > 9U)
++        return -EINVAL;
++    usb_spin_lock_irqsave(&my_std_hid->write_spinlock, flags);
++    if (!my_std_hid->connect_flag || my_std_hid->std_suspended) {
++        usb_spin_unlock_irqrestore(&my_std_hid->write_spinlock, flags);
++        return -ENOLINK;
++    }
++    if (generation != my_std_hid->std_generation) {
++        usb_spin_unlock_irqrestore(&my_std_hid->write_spinlock, flags);
++        return -ESTALE;
++    }
++    if (my_std_hid->write_pending) {
++        usb_spin_unlock_irqrestore(&my_std_hid->write_spinlock, flags);
++        return -EAGAIN;
++    }
++    my_std_hid->write_pending = 1;
++    struct usb_request *req = my_std_hid->req;
++    uint32_t len = min_t(unsigned, count, my_std_hid->report_length);
++    if (!req) {
++        my_std_hid->write_pending = 0;
++        usb_spin_unlock_irqrestore(&my_std_hid->write_spinlock, flags);
++        return -ENOLINK;
++    }
++    memcpy(req->buf, buffer, len);
++    req->status = 0;
++    req->zero = 0;
++    req->length = len;
++    req->complete = f_stdhid_req_complete;
++    req->context = my_std_hid;
++    ret = usb_ep_queue(my_std_hid->in_ep, req);
++    if (ret < 0) {
++        my_std_hid->write_pending = 0;
++        my_std_hid->std_errors++;
++        usb_spin_unlock_irqrestore(&my_std_hid->write_spinlock, flags);
++        return ret;
++    }
++    usb_spin_unlock_irqrestore(&my_std_hid->write_spinlock, flags);
++    return (int)len;
++}
++
++void gadget_std_hid_idle(uint32_t now, unsigned mask)
++{
++    (void)now;
++    (void)mask;
++}
+diff --git a/code/middleware/usb/gadget/display_uac1_hid/f_uac1.c b/code/middleware/usb/gadget/display_uac1_hid/f_uac1.c
+index c69dc2aa..9da801be 100644
+--- a/code/middleware/usb/gadget/display_uac1_hid/f_uac1.c
++++ b/code/middleware/usb/gadget/display_uac1_hid/f_uac1.c
+@@ -181,12 +181,13 @@ static struct uac1_as_header_descriptor as_in_header_desc = {
+ 
+ static struct uac_format_type_i_discrete_descriptor *as_out_type_i_desc;
+ 
+-/* Standard ISO OUT Endpoint Descriptor */
++/* Adaptive sink: app/usb_display tracks host clock in its PCM resampler.
++ * No unimplemented asynchronous feedback endpoint is advertised. */
+ static struct usb_endpoint_descriptor as_out_ep_desc = {
+     .bLength =        USB_DT_ENDPOINT_AUDIO_SIZE,
+     .bDescriptorType =    USB_DT_ENDPOINT,
+     .bEndpointAddress =    USB_DIR_OUT,
+-    .bmAttributes =        USB_ENDPOINT_SYNC_ASYNC
++    .bmAttributes =        USB_ENDPOINT_SYNC_ADAPTIVE
+                 | USB_ENDPOINT_XFER_ISOC,
+     /* .wMaxPacketSize    =    DYNAMIC */
+     .bInterval =        4,
+@@ -311,12 +312,12 @@ enum {
+ };
+ 
+ static struct usb_string strings_uac1[] = {
+-    [STR_ASSOC].s = "Source/Sink",
++    [STR_ASSOC].s = "G32 USB Audio",
+     [STR_AC_IF].s = "AC Interface",
+     [STR_USB_OUT_IT].s = "Playback Input terminal",
+     [STR_USB_OUT_IT_CH_NAMES].s = "Playback Channels",
+     [STR_SFEATURE_UNIT].s = "Playback Volume",
+-    [STR_IO_OUT_OT].s = "Playback Output terminal",
++    [STR_IO_OUT_OT].s = "G32 Speaker",
+     [STR_IO_IN_IT].s = "Capture Input terminal",
+     [STR_IO_IN_IT_CH_NAMES].s = "Capture Channels",
+     [STR_CFEATURE_UNIT].s = "Capture Volume",
+@@ -653,19 +654,25 @@ static int f_audio_set_alt(struct usb_function *f, unsigned intf, unsigned alt)
+     }
+ 
+     if (intf == uac1->as_out_intf) {
+-        if (alt)
++        uac1->as_out_alt = alt;
++
++        if (alt) {
+             ret = u_audio_start_playback(&uac1->g_audio);
+-        else
++            /* A fixed-rate host may omit SET_CUR, or send it before ALT 1.
++             * Queue OUT requests with the current/default rate in either case. */
++            if (!ret)
++                ret = u_audio_set_rate_playback(&uac1->g_audio);
++            if (ret)
++                u_audio_stop_playback(&uac1->g_audio);
++        } else
+             u_audio_stop_playback(&uac1->g_audio);
+-        if (!ret)
+-            uac1->as_out_alt = alt;
+     } else if (intf == uac1->as_in_intf) {
++        uac1->as_in_alt = alt;
++
+         if (alt)
+             ret = u_audio_start_capture(&uac1->g_audio);
+         else
+             u_audio_stop_capture(&uac1->g_audio);
+-        if (!ret)
+-            uac1->as_in_alt = alt;
+     } else {
+         printf("%s:%d Error!\n", __func__, __LINE__);
+         return -EINVAL;
+diff --git a/code/middleware/usb/gadget/display_uac1_hid/hid.h b/code/middleware/usb/gadget/display_uac1_hid/hid.h
+index 6cdd459a..25fd6a20 100644
+--- a/code/middleware/usb/gadget/display_uac1_hid/hid.h
++++ b/code/middleware/usb/gadget/display_uac1_hid/hid.h
+@@ -100,6 +100,16 @@ struct f_hidg {
+     uint8_t connect_flag;
+     u8 interface_id;
+ 
++    /* MI_04 standard input state; used only by the independent std-HID instance. */
++    uint8_t std_suspended;
++    uint32_t std_generation;
++    uint32_t std_completed;
++    uint32_t std_errors;
++    uint32_t std_leds;
++    uint32_t std_led_updates;
++    uint32_t std_suspends;
++    uint32_t std_resumes;
++
+     connect_callback_t connect_cb;
+     hid_request_callback_t request_cb;
+     thread_waiter_t connect_wait;
+@@ -113,5 +123,7 @@ static inline struct f_hidg *func_to_hidg(struct usb_function *f)
+ 
+ struct usb_function *hid_device_alloc(const struct hid_report_descriptor *hid_report, connect_callback_t connect_cb, hid_request_callback_t request_cb);
+ void hid_device_free(void);
++struct usb_function *hid_std_device_alloc(connect_callback_t connect_cb);
++void hid_std_device_free(void);
+ 
+ #endif /* __HID_H */

@@ -1,0 +1,9 @@
+{
+  "generator_sha256": "c93ca7037ed6d1a15efdd80e1fef1e65c36d905ae3feb4060f77706154f72019",
+  "source_sha256": "4dcbd0e8c4fa0d88cc4ca87e9845f01631b683a9283c0b163c50cb49f42b1054",
+  "frames": 60,
+  "period_ms": 100,
+  "cycle_ms": 6000,
+  "static_bytes": 865264,
+  "work_buffers": 0
+}

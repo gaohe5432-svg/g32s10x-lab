@@ -1,0 +1,6 @@
+{
+  "source_sha256": "ed083907ad8dc61ec8bd50be287ec57818df7a593262ede90e69c6c532e6ffae",
+  "binary_sha256": "6d7e3ad773d31ba835b780f95c08aaa45c24ede35d4152600eda0f21c662698c",
+  "bytes": 8704,
+  "target": "x64 .NET Framework 4 / process loopback Windows build >=20348"
+}
